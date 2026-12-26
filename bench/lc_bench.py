@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""v13 extended bench for Ling-3.2-flash: long-context decode, needle recall, agent-edit (suffix-friendly),
+"""v13 extended bench for Ling-3.3-flash: long-context decode, needle recall, agent-edit (suffix-friendly),
 and decode stall while a cold prefill lands. Stdlib only.
 Usage: lc_bench.py <base_url> <label> [model]
 """
 import concurrent.futures, json, random, sys, threading, time, urllib.request
 
-BASE = sys.argv[1]; LABEL = sys.argv[2]; MODEL = sys.argv[3] if len(sys.argv) > 3 else "ling-3.2-flash"
+BASE = sys.argv[1]; LABEL = sys.argv[2]; MODEL = sys.argv[3] if len(sys.argv) > 3 else "Ling-3.3-flash"
 rng = random.Random(1234)  # deterministic filler, identical across arms
 WORDS = ("cluster node fabric tensor kernel latency budget router expert shard cache prefix token decode "
          "prefill scheduler memory bandwidth switch rail packet queue agent tool schema graph vector index "

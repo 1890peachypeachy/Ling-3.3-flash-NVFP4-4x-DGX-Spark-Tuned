@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Standardized Hill-Climb Benchmark Suite for Ling-3.2-flash on 4x DGX Spark."""
+"""Standardized Hill-Climb Benchmark Suite for Ling-3.3-flash on 4x DGX Spark."""
 import concurrent.futures
 import json
 import sys
 import time
 import urllib.request
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8888"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8899"
 LABEL = sys.argv[2] if len(sys.argv) > 2 else "run"
-MODEL = sys.argv[3] if len(sys.argv) > 3 else "ling-3.2-flash"
+MODEL = sys.argv[3] if len(sys.argv) > 3 else "Ling-3.3-flash"
 WARM = LABEL == "warm"
 CONC = [8] if WARM else [4, 8, 16]
 

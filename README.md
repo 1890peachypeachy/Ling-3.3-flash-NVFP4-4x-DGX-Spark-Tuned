@@ -2,6 +2,27 @@
 
 Tuned **vLLM TP4** serving recipe for **[`inclusionAI/Ling-3.3-flash`](https://huggingface.co/inclusionAI/Ling-3.3-flash)** (564B total / 25B active hybrid-linear MoE, MIT, native text+image+video, 1M context) on **4× NVIDIA DGX Spark (GB10, `sm_121a`)** over 200G dual-HCA lossless RoCEv2.
 
+## DSpark at 262,144 tokens · December 26, 2026
+
+**60.16 tokens/s on one stream**, up from 28.09 with the previous recipe. We chose [orig5b12x](launch-dspark-262k.sh) for interactive use. The DeepGEMM variant scored slightly higher at 16 streams (193.2 tokens/s) and on cold prefill (1,846 tokens/s).
+
+| Four Sparks, TP4 | Previous B12x | B12x + DSpark |
+|---|---:|---:|
+| Single stream, tokens/s | 28.09 | **60.16** |
+| 4 / 8 / 16 streams, aggregate tokens/s | 69.5 / 105.3 / 153.9 | **103.9 / 133.3 / 187.9** |
+| Cold prefill, 18,800 tokens, tokens/s | 1,610 | **1,792.6** |
+| Decode at 137K, tokens/s | 27.23 | **35.85** |
+| KV capacity, tokens | **2,298,129** | 921,687 |
+| Maximum sequences | 32 | 16 |
+
+The **2.14×** gain compares complete recipes. We enabled fused compressed sparse attention (CSA) prefill, added a five-token draft and reduced the sequence limit. Keep the [previous launcher](launch-b12x-262k.sh) if KV capacity matters more.
+
+Single-stream scores average four workload medians from three runs each. Code reached 49.80, JSON 68.63, math 74.23 and explanation 47.98 tokens/s. Mean output per verification step was 3.72 (one plus accepted draft tokens per draft). The separate agent-edit test reached **89.41 tokens/s** with the expected prefix.
+
+Math, tool calling and all three retrieval checks passed. At about 34K, 85K and 137K input tokens, time to first token was 18.46, 47.49 and 77.12 seconds. The largest retrieval test covered 137K of the configured 262K window.
+
+[Setup](#quickstart) · [Six benchmark runs (JSON)](results/overnight.json) · [Earlier tuning experiments](docs/HILLCLIMB.md)
+
 ### Highlights (No-Draft Target Stack, 262K Context)
 
 | Metric | Baseline (`nodraft`, BF16 trunk + NCCL + Marlin) | Prior Best (`hum0`, DeepGEMM FP8 + Humming + SparkNet) | **Champion (`b12x_262k`)** | Gain vs Baseline |
@@ -17,13 +38,14 @@ Tuned **vLLM TP4** serving recipe for **[`inclusionAI/Ling-3.3-flash`](https://h
 
 ---
 
-## Why There Is No DSpark Drafter Yet (Upstream Corruption)
+## Which DSpark weights to use
 
 Unlike `Ling-3.2-flash` (which had built-in MTP layers), `Ling-3.3-flash` sets `num_nextn_predict_layers: 0` and ships speculative decoding as a separate 3-layer DSpark drafter: **[`inclusionAI/Ling-3.3-flash-dspark`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark)**.
 
-With a working DSpark drafter (3.5–4.5× acceptance), this `b12x_262k` stack should immediately jump from **28.1 tok/s** to **~65–95+ tok/s** single-stream decode.
+Use the [original draft weights](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/5f452e1905d30e78829b2fb0b3bdd9ad461c80db). We found zero all-zero 4 KiB pages in this file. The [preparation script](scripts/prepare_dspark.sh) pins the weights separately from the metadata, generates a standalone MLA config and verifies SHA-256 hashes.
 
-However, **the current Hugging Face upload of `draft_model.safetensors` is corrupted upstream**:
+The following observations apply to the **damaged replacement** only.
+
 - **File:** `inclusionAI/Ling-3.3-flash-dspark/draft_model.safetensors`
 - **Commit:** `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`
 - **LFS SHA256:** `489e2d54b8c33a9b95c099ebb96ccb8b0c4aba8ad494a99c5e764cc0a5230f46`
@@ -40,14 +62,10 @@ However, **the current Hugging Face upload of `draft_model.safetensors` is corru
 
 - **Verified independently:** Both our vLLM DSpark wiring and a standalone PyTorch reference matched token-for-token and collapsed to **1.19 acceptance** (`pos0=16.1%`, `pos1=1.9%`, `pos2=0.2%` — only the untouched Markov head firing).
 - **Community GGUF derived from the same upload:** We also checked `V3sr/Ling-3.3-flash-dspark-chonk-GGUF` (`Ling-3.3-flash-dspark-BF16.gguf`) via HTTP Range fetch and confirmed the exact same zero counts (`output_norm`: 2,598/4,096, `blk.0.attn_norm`: 3,545/4,096, `blk.0.ffn_norm`: 3,802/4,096).
-- **Reproduce in 2 seconds (no download required):**
+- **Inspect the affected revision with HTTP range requests:**
   ```bash
   python3 scripts/verify_dspark_corruption.py
   ```
-
-Once `inclusionAI` re-uploads an intact `draft_model.safetensors`, drop it in and re-enable `--speculative-config '{"method":"dspark",...}'` on top of `launch-b12x-262k.sh`.
-
----
 
 ## Key Optimizations in `b12x_262k`
 
@@ -70,35 +88,71 @@ Once `inclusionAI` re-uploads an intact `draft_model.safetensors`, drop it in an
 
 ## Quickstart
 
-### 1. Build the Hybrid FP8-Trunk + NVFP4-Experts Checkpoint
-1. Download the NVFP4 routed experts (`Ling-3.3-flash-NVFP4`) and the official FP8 trunk shards (`inclusionAI/Ling-3.3-flash`) into `$MODELS_DIR`.
-2. Merge them (hard-links expert shards, rewrites only trunk shards):
-   ```bash
-   python3 scripts/merge_fp8_trunk.py
-   ```
-3. Patch vLLM's `fp8.py` so `expert_dtype="nvfp4a16"` dispatches to `ModelOptNvFp4FusedMoE`:
-   ```bash
-   python3 patches/patch_fp8.py /path/to/vllm/model_executor/layers/quantization/fp8.py ./patches/fp8.py
-   ```
+Run from the repo root on Linux ARM64 with Docker, NVIDIA GPU support, Python 3, curl, unzip and the Hugging Face CLI. Use four idle Sparks on a trusted dual-HCA RoCE fabric. Review the model code before launch because vLLM uses `--trust-remote-code`. The API binds to loopback.
 
-### 2. Launch on 4× DGX Spark (TP4)
-Start workers (ranks 1, 2, 3) then head (rank 0):
+### 1. Prepare weights on a writable filesystem
+
+Use an empty output directory. The merge hard-links expert files on the same filesystem. Share the prepared directories read-only over the fabric or replicate them to the same paths on each rank.
+
 ```bash
-# On each node (rank 0 = head, ranks 1-3 = headless workers):
-MODEL_DIR=/var/tmp/models/Ling-3.3-flash-NVFP4-FP8T \
-MASTER_ADDR=10.73.0.3 \
-./launch-b12x-262k.sh <rank>
+set -e
+m=/var/tmp/models
+hf download Xylolabs/Ling-3.3-flash-NVFP4 --local-dir "$m/Ling-3.3-flash-NVFP4"
+hf download inclusionAI/Ling-3.3-flash --revision dc830a57e4d00d675978946b7a48f33115a6af6c \
+  config.json model.safetensors.index.json model-00001-of-00053.safetensors model-00002-of-00053.safetensors \
+  --local-dir "$m/Ling-3.3-flash-fp8trunk"
+python3 scripts/merge_fp8_trunk.py
+bash scripts/prepare_dspark.sh
 ```
 
-### 3. Benchmark & Verify
+### 2. Prepare the runtime on each node
+
+The tested stack used a locally tagged dev845 base with a dev872 vLLM wheel overlay and SparkNet v0.6.0. The Dockerfile uses the recorded nightly build commit. We checked generated patches and dry-run arguments against all four deployed ranks, excluding profiling. A fresh build from the public image tag remains unverified. Override it with `--build-arg BASE_IMAGE=your-compatible-image` if needed.
+
 ```bash
-python3 bench/hc_bench.py http://127.0.0.1:8899 b12x_262k Ling-3.3-flash
-python3 bench/lc_bench.py http://127.0.0.1:8899 b12x_262k Ling-3.3-flash
+set -e
+docker build -t ling33-sparknet:v1 -f docker/Dockerfile.sparknet docker
+pin=/var/tmp/models/ling33-runtime/pinned
+rev=999a4e760afe903c0e887dbf1969166fb621f077
+wheel=vllm-0.36.0rc1.dev872%2Bg999a4e760-cp311-abi3-manylinux_2_28_aarch64.whl
+# Extract once into a fresh directory. Skip extraction and effort.py on prepared shared mounts.
+test ! -e "$pin/vllm"
+mkdir -p "$pin"
+curl -fSL "https://wheels.vllm.ai/$rev/$wheel" -o "$pin/runtime.whl"
+unzip -q "$pin/runtime.whl" -d "$pin"
+python3 patches/effort.py "$pin"
+python3 patches/patch_fp8.py "$pin/vllm/model_executor/layers/quantization/fp8.py" patches/fp8.py
+python3 patches/mark_csa.py < "$pin/vllm/models/bailing_v3/nvidia/ops/csa.py" > patches/csa.py
 ```
 
-See [`docs/HILLCLIMB.md`](docs/HILLCLIMB.md) for the full 15-arm experiment log, profiler breakdown, and rejected levers.
+The launcher disables specific FP8 linear kernels to select B12x while keeping `VLLM_USE_DEEP_GEMM=1` for fused CSA. The CSA patch logs the first completed fused prefill. Look for `LING_CSA_FUSED_PREFILL_COMPLETED` after a long prompt.
 
----
+### 3. Launch workers first, then the head
+
+Match the HCA names, subnet mapping and NCCL address range in [the shared launcher](launch-b12x-262k.sh) to your fabric. Set the same four addresses in rank order on every node. Run the dry check on each node with its own rank (0–3). It hashes the draft and prints the Docker command.
+
+```bash
+export NODE_IPS="10.73.0.1 10.73.0.2 10.73.0.3 10.73.0.4"  # example
+rank=1  # change per host
+DRY_RUN=1 ./launch-dspark-262k.sh "$rank"
+```
+
+After all checks pass, run the following once per host in order **1, 2, 3, 0**. Use only one recipe at a time.
+
+```bash
+./launch-dspark-262k.sh "$rank"
+docker logs -f ling33-tp4
+```
+
+### 4. Benchmark on rank 0
+
+```bash
+base=http://127.0.0.1:8899
+curl -fsS "$base/v1/models"
+python3 bench/hc_bench.py "$base" warm Ling-3.3-flash
+python3 bench/hc_bench.py "$base" orig5b12x Ling-3.3-flash
+python3 bench/lc_bench.py "$base" orig5b12x Ling-3.3-flash
+```
 
 ## Credits
 

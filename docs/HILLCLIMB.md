@@ -1,5 +1,7 @@
 # Ling-3.3-flash 4× DGX Spark Hill-Climb Log
 
+> December 25 baseline. The [December 26 DSpark recipe](../README.md) uses the intact earlier draft. See [all six follow-up runs](../results/overnight.json).
+
 Hardware: **4× NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB unified RAM each)** connected via **dual-HCA 200G lossless RoCEv2** (`rocep1s0f1` on `10.73.0.0/24`, `roceP2p1s0f1` on `10.74.0.0/24`, TC=106, SL=3).
 Runtime: **vLLM `v0.36.0rc1.dev872+g999a4e760`** + **SparkNet v0.6.0** one-shot RoCE collectives.
 

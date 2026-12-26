@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Champion launcher for Ling-3.3-flash (Hybrid Block-FP8 trunk + NVFP4 routed experts)
+# Shared launcher for Ling-3.3-flash (Hybrid Block-FP8 trunk + NVFP4 routed experts)
 # on 4x NVIDIA DGX Spark (GB10, sm_121a) with SparkNet v0.6.0 + B12x FP8 trunk + Humming MoE.
 #
 # Usage:
@@ -29,8 +29,11 @@ NET_IF="${NET_IF:-$(ip -o addr show | awk -v ip="$HOST_IP/" 'index($4,ip)==1 {pr
 
 PORT="${PORT:-8899}"
 HOST="${HOST:-127.0.0.1}"
+default_seqs=32
+if [[ ${LING_DSPARK:-0} == 1 ]]; then default_seqs=16; fi
 CTX="${CTX:-262144}"
-SEQS="${SEQS:-32}"
+SEQS="${SEQS:-$default_seqs}"
+DEEP_GEMM=0
 BATCH="${BATCH:-3328}"        # 2 x 1664 aligned KDA/MLA page size
 GMU="${GMU:-0.84}"
 KVD="${KVD:-fp8}"
@@ -52,7 +55,30 @@ if [ -f "$FP8_PATCH_FILE" ]; then
   MOUNT_ARGS+=(-v "$FP8_PATCH_FILE:/pin/vllm/model_executor/layers/quantization/fp8.py:ro")
 fi
 
-mkdir -p "$CACHE_DIR"
+if [[ ${LING_DSPARK:-0} == 1 ]]; then
+  DEEP_GEMM=1
+  DRAFT_DIR="${DRAFT_DIR:-/var/tmp/models/Ling-3.3-flash-dspark-5f452e1}"
+  CSA_FILE="${CSA_FILE:-$(dirname "$FP8_PATCH_FILE")/csa.py}"
+  for file in "$PINNED_VLLM_DIR/vllm/__init__.py" "$MODEL_DIR/config.json" "$FP8_PATCH_FILE" "$CSA_FILE" "$DRAFT_DIR/draft_model.safetensors.index.json"; do
+    [[ -s "$file" ]] || { echo "Missing $file" >&2; exit 1; }
+  done
+  [[ -n "$NET_IF" ]] || { echo "Check NODE_IPS and NET_IF" >&2; exit 1; }
+  (cd "$DRAFT_DIR" && sha256sum -c - <<'HASHES'
+8a7fef9dfd2bd737b9d929c71ce2294cac2d09485349926809d681b9a5afa9a0  draft_model.safetensors
+5ee07f1d4f5ac590800c812b38eb94f2b9fb8230b853194acc9a5ad35adb8359  config.json
+bdc1068b529c502826469ef836f6aba9fc5aa2e4b1dedb4f155cf004171c61f9  draft_model.safetensors.index.json
+HASHES
+  )
+  MOUNT_ARGS+=(-v "$DRAFT_DIR:/models/Ling-3.3-flash-dspark:ro"
+    -v "$CSA_FILE:/pin/vllm/models/bailing_v3/nvidia/ops/csa.py:ro")
+  EXTRA_ARGS+=(--speculative-config '{"method":"dspark","model":"/models/Ling-3.3-flash-dspark","num_speculative_tokens":5,"attention_backend":"TRITON_MLA","moe_backend":"triton","enable_adaptive_verification":false}')
+fi
+
+if [[ ${DRY_RUN:-0} == 1 ]]; then
+  docker() { printf '%q ' docker "$@"; echo; }
+else
+  mkdir -p "$CACHE_DIR"
+fi
 
 docker run --restart no --name "$CONTAINER_NAME" -d \
   --gpus all --network host --ipc host \
@@ -64,7 +90,7 @@ docker run --restart no --name "$CONTAINER_NAME" -d \
   -e HF_HOME=/cache/hf \
   -e HF_HUB_OFFLINE=1 \
   -e VLLM_CACHE_ROOT=/cache/vllm \
-  -e VLLM_USE_DEEP_GEMM=0 \
+  -e VLLM_USE_DEEP_GEMM="$DEEP_GEMM" \
   -e VLLM_DEEP_GEMM_WARMUP=skip \
   -e VLLM_DISABLED_KERNELS=FlashInferFp8DeepGemmDynamicBlockLinearKernel,DeepGemmFp8BlockLinearKernel,FlashInferTrtllmFp8BlockLinearKernel,CutlassFp8BlockLinearKernel \
   -e LING32_SPARKNET=1 \
@@ -121,4 +147,4 @@ docker run --restart no --name "$CONTAINER_NAME" -d \
   --tool-call-parser ling3 \
   --enable-auto-tool-choice \
   --trust-remote-code \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

@@ -8,12 +8,12 @@ import json
 import struct
 import subprocess
 
-URL = "https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/resolve/main/draft_model.safetensors"
+URL = "https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/resolve/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c/draft_model.safetensors"
 
 
 def fetch_range(start: int, end: int) -> bytes:
     return subprocess.check_output(
-        ["curl", "-sL", "-r", f"{start}-{end}", URL], timeout=30
+        ["curl", "-fsSL", "-r", f"{start}-{end}", URL], timeout=30
     )
 
 
