@@ -57,21 +57,29 @@ fi
 
 if [[ ${LING_DSPARK:-0} == 1 ]]; then
   DEEP_GEMM=1
-  DRAFT_DIR="${DRAFT_DIR:-/var/tmp/models/Ling-3.3-flash-dspark-5f452e1}"
+  DRAFT_DIR="${DRAFT_DIR:-/var/tmp/models/Ling-3.3-flash-dspark-7516999}"
   CSA_FILE="${CSA_FILE:-$(dirname "$FP8_PATCH_FILE")/csa.py}"
-  for file in "$PINNED_VLLM_DIR/vllm/__init__.py" "$MODEL_DIR/config.json" "$FP8_PATCH_FILE" "$CSA_FILE" "$DRAFT_DIR/draft_model.safetensors.index.json"; do
+  SCHED_FILE="${SCHED_FILE:-$(dirname "$FP8_PATCH_FILE")/scheduler_il.py}"
+  PREFILL_INTERVAL="${PREFILL_INTERVAL:-5}"
+  LONG_PREFILL_THRESHOLD="${LONG_PREFILL_THRESHOLD:-1792}"
+  for file in "$PINNED_VLLM_DIR/vllm/__init__.py" "$MODEL_DIR/config.json" "$FP8_PATCH_FILE" "$CSA_FILE" "$SCHED_FILE" "$DRAFT_DIR/draft_model.safetensors.index.json"; do
     [[ -s "$file" ]] || { echo "Missing $file" >&2; exit 1; }
   done
   [[ -n "$NET_IF" ]] || { echo "Check NODE_IPS and NET_IF" >&2; exit 1; }
   (cd "$DRAFT_DIR" && sha256sum -c - <<'HASHES'
-8a7fef9dfd2bd737b9d929c71ce2294cac2d09485349926809d681b9a5afa9a0  draft_model.safetensors
+2381082eb6eac4383306cce5e212b566094504befdf6cc0510e68b8c6b1c2dbd  draft_model.safetensors
 5ee07f1d4f5ac590800c812b38eb94f2b9fb8230b853194acc9a5ad35adb8359  config.json
 bdc1068b529c502826469ef836f6aba9fc5aa2e4b1dedb4f155cf004171c61f9  draft_model.safetensors.index.json
 HASHES
   )
   MOUNT_ARGS+=(-v "$DRAFT_DIR:/models/Ling-3.3-flash-dspark:ro"
-    -v "$CSA_FILE:/pin/vllm/models/bailing_v3/nvidia/ops/csa.py:ro")
-  EXTRA_ARGS+=(--speculative-config '{"method":"dspark","model":"/models/Ling-3.3-flash-dspark","num_speculative_tokens":5,"attention_backend":"TRITON_MLA","moe_backend":"triton","enable_adaptive_verification":false}')
+    -v "$CSA_FILE:/pin/vllm/models/bailing_v3/nvidia/ops/csa.py:ro"
+    -v "$SCHED_FILE:/pin/vllm/v1/core/sched/scheduler.py:ro")
+  EXTRA_ARGS+=(
+    --speculative-config '{"method":"dspark","model":"/models/Ling-3.3-flash-dspark","num_speculative_tokens":5,"attention_backend":"TRITON_MLA","moe_backend":"triton","enable_adaptive_verification":false}'
+    --prefill-schedule-interval "$PREFILL_INTERVAL"
+    --long-prefill-token-threshold "$LONG_PREFILL_THRESHOLD"
+  )
 fi
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then

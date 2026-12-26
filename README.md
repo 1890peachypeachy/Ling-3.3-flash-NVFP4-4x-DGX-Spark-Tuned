@@ -2,26 +2,34 @@
 
 Tuned **vLLM TP4** serving recipe for **[`inclusionAI/Ling-3.3-flash`](https://huggingface.co/inclusionAI/Ling-3.3-flash)** (564B total / 25B active hybrid-linear MoE, MIT, native text+image+video, 1M context) on **4× NVIDIA DGX Spark (GB10, `sm_121a`)** over 200G dual-HCA lossless RoCEv2.
 
-## DSpark at 262,144 tokens · December 26, 2026
+## DSpark + Prefill-Decode Interleaving at 262K · December 26, 2026
 
-**60.16 tokens/s on one stream**, up from 28.09 with the previous recipe. We chose [orig5b12x](launch-dspark-262k.sh) for interactive use. The DeepGEMM variant scored slightly higher at 16 streams (193.2 tokens/s) and on cold prefill (1,846 tokens/s).
+**60–64 tokens/s on one stream** (**198.7 tok/s** at 16 streams, **89.83 tok/s** on agent edits), with **decode-first prefill interleaving** so giant cold prompts (100K–240K) no longer stall concurrent decode streams or block short agent turns.
 
-| Four Sparks, TP4 | Previous B12x | B12x + DSpark |
-|---|---:|---:|
-| Single stream, tokens/s | 28.09 | **60.16** |
-| 4 / 8 / 16 streams, aggregate tokens/s | 69.5 / 105.3 / 153.9 | **103.9 / 133.3 / 187.9** |
-| Cold prefill, 18,800 tokens, tokens/s | 1,610 | **1,792.6** |
-| Decode at 137K, tokens/s | 27.23 | **35.85** |
-| KV capacity, tokens | **2,298,129** | 921,687 |
-| Maximum sequences | 32 | 16 |
+| Four Sparks, TP4 | No-Draft B12x | DSpark (`orig5b12x`) | **DSpark + Interleave (`d26k5_il5`)** |
+|---|---:|---:|---:|
+| Single stream mean, tokens/s | 28.09 | 60.16 | **59.97–63.85** *(run variance; code up to 74.3, math 75.4)* |
+| 4 / 8 / 16 streams, aggregate tokens/s | 69.5 / 105.3 / 153.9 | 103.9 / 133.3 / 187.9 | **104.4 / 131.0 / 198.7** |
+| Cold prefill, 18,800 tokens, tokens/s | 1,610 | 1,792.6 | **1,812.3** (`10.37s` cold / `0.64s` warm) |
+| Solo 137K cold prefill TTFT | 175.9 s (pre-CSA) | 77.12 s | **77.12 s** (`1,777.4 tok/s`, 0% solo penalty) |
+| Agent edit, tokens/s | 27.98 | 89.41 | **89.83** (`correct_prefix=True`) |
+| 33K interleaved worst decode stall | 1.659 s | 1.718 s | **1.115 s** (**-35%**) |
+| Active decode during giant cold prefill | — | 2.2–3.6 tok/s *(240K)* | **16.24 tok/s** *(95K stress, 1.102s max gap)* |
+| Short request arriving mid-long-prefill | — | Blocked in `WAITING` | **3.06 s TTFT** |
+| KV capacity, tokens | **2,298,129** | 921,687 | **953,757** |
+| Maximum sequences | 32 | 16 | 16 |
 
-The **2.14×** gain compares complete recipes. We enabled fused compressed sparse attention (CSA) prefill, added a five-token draft and reduced the sequence limit. Keep the [previous launcher](launch-b12x-262k.sh) if KV capacity matters more.
+### Why prefill-decode interleaving matters on GB10
 
-Single-stream scores average four workload medians from three runs each. Code reached 49.80, JSON 68.63, math 74.23 and explanation 47.98 tokens/s. Mean output per verification step was 3.72 (one plus accepted draft tokens per draft). The separate agent-edit test reached **89.41 tokens/s** with the expected prefix.
+Without interleaving, a single ~240K cold prompt consumes the entire `3328`-token batch budget on every step (~1.3s/step eager prefill), collapsing concurrent decode streams to ~2–4 tok/s and trapping short arrivals in `WAITING`. `d26k5_il5` adds three surgical pieces with **0% penalty on solo cold prefills**:
 
-Math, tool calling and all three retrieval checks passed. At about 34K, 85K and 137K input tokens, time to first token was 18.46, 47.49 and 77.12 seconds. The largest retrieval test covered 137K of the configured 262K window.
+1. **`--prefill-schedule-interval 5`:** runs 4 pure CUDA-graphed decode steps between each prefill chunk whenever any stream is decoding (skipped automatically when no stream is decoding).
+2. **`--long-prefill-token-threshold 1792`:** caps concurrent long-prefill chunks to 1 exact KV block (`1792` of `3328`), cutting per-chunk stall and leaving `1,536` tokens/step so short cached turns slip right through (skipped automatically when only 1 request is active).
+3. **[`patches/patch_sched_interleave.py`](patches/patch_sched_interleave.py):** 2-line read-only `scheduler.py` overlay fixing a `dev872` edge case where `prefill_capacity_bound` disabled `prefill_schedule_interval` whenever any request sat in `WAITING`, pausing only on actual KV exhaustion (`prefill_kv_stopped`).
 
-[Setup](#quickstart) · [Six benchmark runs (JSON)](results/overnight.json) · [Earlier tuning experiments](docs/HILLCLIMB.md)
+Math, tool calling and all three retrieval checks (32K/80K/128K) passed. Keep the [no-draft launcher](launch-b12x-262k.sh) if 2.30M KV capacity matters more than single-stream speed.
+
+[Setup](#quickstart) · [Latest `d26k5_il5` benchmark (JSON)](results/d26k5_il5.json) · [Overnight 6-arm runs (JSON)](results/overnight.json) · [Earlier tuning experiments](docs/HILLCLIMB.md)
 
 ### Highlights (No-Draft Target Stack, 262K Context)
 
@@ -42,9 +50,9 @@ Math, tool calling and all three retrieval checks passed. At about 34K, 85K and 
 
 Unlike `Ling-3.2-flash` (which had built-in MTP layers), `Ling-3.3-flash` sets `num_nextn_predict_layers: 0` and ships speculative decoding as a separate 3-layer DSpark drafter: **[`inclusionAI/Ling-3.3-flash-dspark`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark)**.
 
-Use the [original draft weights](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/5f452e1905d30e78829b2fb0b3bdd9ad461c80db). We found zero all-zero 4 KiB pages in this file. The [preparation script](scripts/prepare_dspark.sh) pins the weights separately from the metadata, generates a standalone MLA config and verifies SHA-256 hashes.
+Use the [verified Dec 26 re-upload](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/75169994ab632375fed7c84011b090390ab04abc) (SHA-256 `2381082e...`, 0 all-zero 4 KiB pages; improved single-stream decode +6.1% over the earlier `5f452e1` weights). The [preparation script](scripts/prepare_dspark.sh) pins that exact commit, generates a standalone MLA config and verifies SHA-256 hashes.
 
-The following observations apply to the **damaged replacement** only.
+The following observations apply to the **damaged Dec 25 upload** (`209b980d...`) only.
 
 - **File:** `inclusionAI/Ling-3.3-flash-dspark/draft_model.safetensors`
 - **Commit:** `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c`
@@ -123,9 +131,10 @@ unzip -q "$pin/runtime.whl" -d "$pin"
 python3 patches/effort.py "$pin"
 python3 patches/patch_fp8.py "$pin/vllm/model_executor/layers/quantization/fp8.py" patches/fp8.py
 python3 patches/mark_csa.py < "$pin/vllm/models/bailing_v3/nvidia/ops/csa.py" > patches/csa.py
+python3 patches/patch_sched_interleave.py "$pin/vllm/v1/core/sched/scheduler.py" patches/scheduler_il.py
 ```
 
-The launcher disables specific FP8 linear kernels to select B12x while keeping `VLLM_USE_DEEP_GEMM=1` for fused CSA. The CSA patch logs the first completed fused prefill. Look for `LING_CSA_FUSED_PREFILL_COMPLETED` after a long prompt.
+The launcher disables specific FP8 linear kernels to select B12x while keeping `VLLM_USE_DEEP_GEMM=1` for fused CSA, and mounts `patches/scheduler_il.py` with `--prefill-schedule-interval 5 --long-prefill-token-threshold 1792`. Look for `LING_INTERLEAVE_STRICT active` at boot and `LING_CSA_FUSED_PREFILL_COMPLETED` after a long prompt.
 
 ### 3. Launch workers first, then the head
 
