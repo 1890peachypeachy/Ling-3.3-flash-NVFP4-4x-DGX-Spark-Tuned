@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Champion launcher for Ling-3.3-flash (Hybrid Block-FP8 trunk + NVFP4 routed experts)
+# on 4x NVIDIA DGX Spark (GB10, sm_121a) with SparkNet v0.6.0 + B12x FP8 trunk + Humming MoE.
+#
+# Usage:
+#   ./launch-b12x-262k.sh <rank>   # rank 0 = head (:8899), ranks 1..3 = headless workers
+#
+# Override defaults via env vars:
+#   MODEL_DIR, FP8_PATCH_FILE, PINNED_VLLM_DIR, CACHE_DIR, IMAGE, MASTER_ADDR,
+#   NODE_IPS ("ip0 ip1 ip2 ip3"), PORT, CTX, SEQS, BATCH, GMU
+
+set -euo pipefail
+
+RANK="${1:?Usage: $0 <rank: 0|1|2|3>}"
+case "$RANK" in 0|1|2|3) ;; *) echo "Invalid rank: $RANK" >&2; exit 2 ;; esac
+
+IMAGE="${IMAGE:-ling33-sparknet:v1}"
+MODEL_DIR="${MODEL_DIR:-/var/tmp/models/Ling-3.3-flash-NVFP4-FP8T}"
+FP8_PATCH_FILE="${FP8_PATCH_FILE:-$(cd "$(dirname "$0")" && pwd)/patches/fp8.py}"
+PINNED_VLLM_DIR="${PINNED_VLLM_DIR:-/var/tmp/models/ling33-runtime/pinned}"
+CACHE_DIR="${CACHE_DIR:-/var/tmp/ling33-cache}"
+
+# Fabric IPs in rank order (rank 0 first)
+read -r -a IPS <<< "${NODE_IPS:-10.73.0.3 10.73.0.1 10.73.0.2 10.73.0.4}"
+MASTER_ADDR="${MASTER_ADDR:-${IPS[0]}}"
+MASTER_PORT="${MASTER_PORT:-29551}"
+HOST_IP="${IPS[$RANK]}"
+NET_IF="${NET_IF:-$(ip -o addr show | awk -v ip="$HOST_IP/" 'index($4,ip)==1 {print $2}')}"
+
+PORT="${PORT:-8899}"
+HOST="${HOST:-127.0.0.1}"
+CTX="${CTX:-262144}"
+SEQS="${SEQS:-32}"
+BATCH="${BATCH:-3328}"        # 2 x 1664 aligned KDA/MLA page size
+GMU="${GMU:-0.84}"
+KVD="${KVD:-fp8}"
+CONTAINER_NAME="${CONTAINER_NAME:-ling33-tp4}"
+
+EXTRA_ARGS=()
+if [ "$RANK" != "0" ]; then
+  EXTRA_ARGS+=(--headless)
+fi
+
+MOUNT_ARGS=(
+  -v "$MODEL_DIR:/models/Ling-3.3-flash-NVFP4:ro"
+  -v "$CACHE_DIR:/cache"
+)
+if [ -d "$PINNED_VLLM_DIR" ]; then
+  MOUNT_ARGS+=(-v "$PINNED_VLLM_DIR:/pin:ro" -e PYTHONPATH=/pin)
+fi
+if [ -f "$FP8_PATCH_FILE" ]; then
+  MOUNT_ARGS+=(-v "$FP8_PATCH_FILE:/pin/vllm/model_executor/layers/quantization/fp8.py:ro")
+fi
+
+mkdir -p "$CACHE_DIR"
+
+docker run --restart no --name "$CONTAINER_NAME" -d \
+  --gpus all --network host --ipc host \
+  --memory 110g --memory-swap 110g --ulimit memlock=-1:-1 \
+  --cap-add IPC_LOCK --device /dev/infiniband:/dev/infiniband \
+  "${MOUNT_ARGS[@]}" \
+  -e VLLM_USE_RUST_FRONTEND=0 \
+  -e VLLM_HOST_IP="$HOST_IP" \
+  -e HF_HOME=/cache/hf \
+  -e HF_HUB_OFFLINE=1 \
+  -e VLLM_CACHE_ROOT=/cache/vllm \
+  -e VLLM_USE_DEEP_GEMM=0 \
+  -e VLLM_DEEP_GEMM_WARMUP=skip \
+  -e VLLM_DISABLED_KERNELS=FlashInferFp8DeepGemmDynamicBlockLinearKernel,DeepGemmFp8BlockLinearKernel,FlashInferTrtllmFp8BlockLinearKernel,CutlassFp8BlockLinearKernel \
+  -e LING32_SPARKNET=1 \
+  -e SPARKNET_ROCE_TOPOLOGY=direct \
+  -e SPARKNET_TRANSPORT=oneshot-switched \
+  -e SPARKNET_ROCE_HCA=rocep1s0f1,roceP2p1s0f1 \
+  -e SPARKNET_ROCE_TRAFFIC_CLASS=106 \
+  -e SPARKNET_ROCE_PROXY_CPU=fast \
+  -e SPARKNET_ROCE_TIMEOUT_MS=300000 \
+  -e SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=524288 \
+  -e SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES=262144 \
+  -e SPARKNET_ROCE_ALLGATHER_MAX_BYTES=262144 \
+  -e 'SPARKNET_ROCE_SUBNETS={"roceP2p1s0f1":"10.74.0.0/24","rocep1s0f1":"10.73.0.0/24"}' \
+  -e NCCL_NET=IB \
+  -e NCCL_IB_DISABLE=0 \
+  -e NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1 \
+  -e NCCL_IB_GID_INDEX=3 \
+  -e NCCL_IB_TC=106 \
+  -e NCCL_IB_SL=3 \
+  -e NCCL_MIN_NCHANNELS=4 \
+  -e NCCL_MAX_NCHANNELS=4 \
+  -e NCCL_IB_ROCE_VERSION_NUM=2 \
+  -e NCCL_IB_ADDR_FAMILY=AF_INET \
+  -e NCCL_IB_ADDR_RANGE=10.73.0.0/24 \
+  -e NCCL_IB_SUBNET_AWARE_ROUTING=1 \
+  -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
+  -e NCCL_ALGO=Ring \
+  -e NCCL_PROTO=^LL128 \
+  -e NCCL_BUFFSIZE=4194304 \
+  -e NCCL_P2P_NET_CHUNKSIZE=524288 \
+  -e NCCL_NCHANNELS_PER_NET_PEER=2 \
+  -e NCCL_SOCKET_IFNAME="$NET_IF" \
+  -e GLOO_SOCKET_IFNAME="$NET_IF" \
+  -e TP_SOCKET_IFNAME="$NET_IF" \
+  -e NCCL_NVLS_ENABLE=0 \
+  -e NCCL_CROSS_NIC=0 \
+  -e NCCL_IB_MERGE_NICS=0 \
+  -e NCCL_CUMEM_ENABLE=0 \
+  --entrypoint python3 "$IMAGE" -m vllm.entrypoints.cli.main serve /models/Ling-3.3-flash-NVFP4 \
+  --served-model-name Ling-3.3-flash \
+  --host "$HOST" --port "$PORT" \
+  --tensor-parallel-size 4 --distributed-executor-backend mp \
+  --nnodes 4 --node-rank "$RANK" \
+  --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
+  --max-model-len "$CTX" \
+  --max-num-seqs "$SEQS" \
+  --max-num-batched-tokens "$BATCH" \
+  --gpu-memory-utilization "$GMU" \
+  --kv-cache-dtype "$KVD" \
+  --moe-backend humming \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --reasoning-config '{"reasoning_start_str":"<think>","reasoning_end_str":"\n\nI should stop thinking and answer directly now.\n</think>"}' \
+  --reasoning-parser ling3 \
+  --tool-call-parser ling3 \
+  --enable-auto-tool-choice \
+  --trust-remote-code \
+  "${EXTRA_ARGS[@]}"
