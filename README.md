@@ -2,24 +2,65 @@
 
 Tuned **vLLM TP4** serving recipe for **[`inclusionAI/Ling-3.3-flash`](https://huggingface.co/inclusionAI/Ling-3.3-flash)** (564B total / 25B active hybrid-linear MoE, MIT, native text+image+video, 1M context) on **4× NVIDIA DGX Spark (GB10, `sm_121a`)** over 200G dual-HCA lossless RoCEv2.
 
-## DSpark + Prefill-Decode Interleaving at 262K · December 26, 2026
+## Current recipe: `d26k5_il5_opt1` · updated December 27, 2026
 
-**60–64 tokens/s on one stream** (**198.7 tok/s** at 16 streams, **89.83 tok/s** on agent edits), with **decode-first prefill interleaving** so giant cold prompts (100K–240K) no longer stall concurrent decode streams or block short agent turns.
+About **68 tokens/s on one stream** and **1,920 tokens/s cold prefill** at 262K context, with DSpark k=5 and decode-first prefill interleaving. `launch-dspark-262k.sh` starts this configuration.
 
-| Four Sparks, TP4 | No-Draft B12x | DSpark (`orig5b12x`) | **DSpark + Interleave (`d26k5_il5`)** |
-|---|---:|---:|---:|
-| Single stream mean, tokens/s | 28.09 | 60.16 | **59.97–63.85** *(run variance; code up to 74.3, math 75.4)* |
-| 4 / 8 / 16 streams, aggregate tokens/s | 69.5 / 105.3 / 153.9 | 103.9 / 133.3 / 187.9 | **104.4 / 131.0 / 198.7** |
-| Cold prefill, 18,800 tokens, tokens/s | 1,610 | 1,792.6 | **1,812.3** (`10.37s` cold / `0.64s` warm) |
-| Solo 137K cold prefill TTFT | 175.9 s (pre-CSA) | 77.12 s | **77.12 s** (`1,777.4 tok/s`, 0% solo penalty) |
-| Agent edit, tokens/s | 27.98 | 89.41 | **89.83** (`correct_prefix=True`) |
-| 33K interleaved worst decode stall | 1.659 s | 1.718 s | **1.115 s** (**-35%**) |
-| Active decode during giant cold prefill | — | 2.2–3.6 tok/s *(240K)* | **16.24 tok/s** *(95K stress, 1.102s max gap)* |
-| Short request arriving mid-long-prefill | — | Blocked in `WAITING` | **3.06 s TTFT** |
-| KV capacity, tokens | **2,298,129** | 921,687 | **953,757** |
-| Maximum sequences | 32 | 16 | 16 |
+**What changed since `d26k5_il5`:** launcher settings only. The weights and vLLM patches are the same.
+
+| Setting | `d26k5_il5` | **`d26k5_il5_opt1`** |
+|---|---:|---:|
+| `--max-num-batched-tokens` | 3328 | **5376** (3 × 1792 KV blocks) |
+| SparkNet all-reduce capacity / dispatch limit | 512 KiB / 256 KiB | **2 MiB / 2 MiB** |
+| SparkNet all-gather limit | 256 KiB | **4 MiB** |
+| SparkNet proxy CPU | `fast` | **`big`** |
+| Container CPU set | all | **`5-9,15-19`** (Cortex-X925 cores) |
+| NCCL algorithm / max channels / buffer | Ring / 4 / 4 MiB | **NCCL default / 8 / 1 MiB** |
+| `MALLOC_ARENA_MAX` / `CUDA_DEVICE_MAX_CONNECTIONS` | unset | **2 / 32** |
+
+These were tested as one bundle, so we can't say how much each setting contributes.
+
+### Before and after, same benchmark (`bench/hc_bench.py`)
+
+| Four Sparks, TP4 | No-draft B12x | `orig5b12x` | `d26k5_il5` | **`d26k5_il5_opt1`** |
+|---|---:|---:|---:|---:|
+| Single stream mean, tokens/s | 28.09 | 60.16 | 59.97 | **65.76** |
+| 4 / 8 / 16 streams, total tokens/s | 69.5 / 105.3 / 153.9 | 103.9 / 133.3 / 187.9 | 104.4 / 131.0 / **198.7** | 102.6 / **137.5** / 185.6 |
+| Cold prefill, 18.8K tokens, tokens/s | 1,610 | 1,792.6 | 1,812.3 | **1,856.2** |
+
+One run each. At 16 streams this run was slower than `d26k5_il5`. We have not repeated the pair to see whether that is run variance.
+
+### Repeated measurement (`bench/matched_bench.py`)
+
+Two separate boots of `d26k5_il5_opt1` with a stricter harness: fixed prompts, 1,024 output tokens, and server-side checks that every prefill was cold. **Do not compare these with the table above**, because the prompts and output lengths differ.
+
+| Metric | Boot 1 | Boot 2 |
+|---|---:|---:|
+| Single stream, temperature 0 / 0.7, tokens/s | 68.2 / 67.4 | 68.3 / 67.7 |
+| Cold prefill, 18.5K / 140K tokens, tokens/s | 1,923 / 1,885 | 1,917 / 1,882 |
+| 8 / 16 streams, total tokens/s (median of 3) | 155.3 / 166.8 | 166.5 / 169.3 |
+| KV capacity, tokens | 1,010,927 | 991,406 |
+| Worst decode gap during a 30K prefill | 1.1 s | 1.1 s |
+| Quality check | 15/16 | 15/16 |
+| Tool calls | 9/9 | 9/9 |
+
+- **Speed depends on the text.** At temperature 0.7, math runs near 83 tokens/s, JSON 75, code 71 and prose 41, because the draft model predicts prose less well.
+- **Long context:** retrieval passed at about 140K and 206K tokens on both boots, and at 261K on boot 2. The 261K test was not completed on boot 1 because of a harness error.
+- **Quality:** the same math question failed on both boots.
+
+### Tried and not adopted (December 27)
+
+| Change | Single stream | Cold prefill 18.5K | 16 streams | Result |
+|---|---:|---:|---:|---|
+| Batch 7168 | 68.7 | 1,897 | 175.0 | Slower prefill, and one repeated lookup returned a wrong answer (unexplained) |
+| CSA score tile 128 MiB | 69.7 | 1,924 | 174.0 | No meaningful gain |
+| Probabilistic drafting | 68.2 | 1,926 | 169.8 | No gain |
+
+[Setup](#quickstart) · [December 27 results (JSON)](results/campaign28.json) · [`d26k5_il5_opt1` first run (JSON)](results/d26k5_il5_opt1.json) · [`d26k5_il5` (JSON)](results/d26k5_il5.json) · [Overnight runs (JSON)](results/overnight.json) · [Earlier tuning](docs/HILLCLIMB.md)
 
 ### Why prefill-decode interleaving matters on GB10
+
+These measurements are from `d26k5_il5` with a 3328-token batch. The current recipe keeps the same three changes with a 5376-token batch.
 
 Without interleaving, a single ~240K cold prompt consumes the entire `3328`-token batch budget on every step (~1.3s/step eager prefill), collapsing concurrent decode streams to ~2–4 tok/s and trapping short arrivals in `WAITING`. `d26k5_il5` adds three surgical pieces with **0% penalty on solo cold prefills**:
 
@@ -159,8 +200,10 @@ docker logs -f ling33-tp4
 base=http://127.0.0.1:8899
 curl -fsS "$base/v1/models"
 python3 bench/hc_bench.py "$base" warm Ling-3.3-flash
-python3 bench/hc_bench.py "$base" orig5b12x Ling-3.3-flash
-python3 bench/lc_bench.py "$base" orig5b12x Ling-3.3-flash
+python3 bench/hc_bench.py "$base" opt1 Ling-3.3-flash
+python3 bench/lc_bench.py "$base" opt1 Ling-3.3-flash
+# Stricter harness. Uses port 8899 and the ling33-tp4 container name.
+mkdir -p out && python3 bench/matched_bench.py opt1 out
 ```
 
 ## Credits

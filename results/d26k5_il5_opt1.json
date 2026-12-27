@@ -1,0 +1,62 @@
+{
+ "label": "d26k5_il5_opt1",
+ "ts": "2026-12-26 22:06:30",
+ "gate_math": true,
+ "gate_tool": true,
+ "c1_runs": {
+  "code": [
+   57.77,
+   66.21,
+   64.11
+  ],
+  "json": [
+   75.64,
+   71.46,
+   76.49
+  ],
+  "math": [
+   79.26,
+   74.27,
+   77.34
+  ],
+  "explain": [
+   41.89,
+   45.95,
+   46.68
+  ]
+ },
+ "c1_mean": 65.76,
+ "c1_by_type": {
+  "code": 64.11,
+  "json": 75.64,
+  "math": 77.34,
+  "explain": 45.95
+ },
+ "c1_mtp_accept": 3.95,
+ "pf16k_toks": 18800,
+ "pf16k_cold_ttft": 10.13,
+ "pf16k_cold_tps": 1856.2,
+ "pf16k_warm_ttft": 0.64,
+ "conc": {
+  "c4": {
+   "total_tps": 102.6,
+   "per_stream": 25.6,
+   "avg_ttft": 0.38
+  },
+  "c8": {
+   "total_tps": 137.5,
+   "per_stream": 17.2,
+   "avg_ttft": 0.41
+  },
+  "c16": {
+   "total_tps": 185.6,
+   "per_stream": 11.6,
+   "avg_ttft": 0.83
+  },
+  "c32": {
+   "total_tps": 182.8,
+   "per_stream": 5.7,
+   "avg_ttft": 8.26
+  }
+ }
+}

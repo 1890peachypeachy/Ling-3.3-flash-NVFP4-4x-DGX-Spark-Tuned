@@ -29,12 +29,32 @@ NET_IF="${NET_IF:-$(ip -o addr show | awk -v ip="$HOST_IP/" 'index($4,ip)==1 {pr
 
 PORT="${PORT:-8899}"
 HOST="${HOST:-127.0.0.1}"
+# No-draft profile. DSpark overrides these with the tuned d26k5_il5_opt1 values.
 default_seqs=32
-if [[ ${LING_DSPARK:-0} == 1 ]]; then default_seqs=16; fi
+default_batch=3328       # 2 x 1664 aligned KDA/MLA page size
+PROXY_CPU=fast
+ALLREDUCE_CAP=524288
+ALLREDUCE_MAX=262144
+ALLGATHER_MAX=262144
+MAX_NCHANNELS=4
+NCCL_BUF=4194304
+TUNE_ARGS=(-e NCCL_ALGO=Ring)
+if [[ ${LING_DSPARK:-0} == 1 ]]; then
+  default_seqs=16
+  default_batch=5376     # 3 x 1792 KV blocks
+  PROXY_CPU=big
+  ALLREDUCE_CAP=2097152
+  ALLREDUCE_MAX=2097152
+  ALLGATHER_MAX=4194304
+  MAX_NCHANNELS=8
+  NCCL_BUF=1048576
+  # GB10 Cortex-X925 cores. NCCL picks its own algorithm in this profile.
+  TUNE_ARGS=(--cpuset-cpus "${CPUSET:-5-9,15-19}" -e MALLOC_ARENA_MAX=2 -e CUDA_DEVICE_MAX_CONNECTIONS=32)
+fi
 CTX="${CTX:-262144}"
 SEQS="${SEQS:-$default_seqs}"
 DEEP_GEMM=0
-BATCH="${BATCH:-3328}"        # 2 x 1664 aligned KDA/MLA page size
+BATCH="${BATCH:-$default_batch}"
 GMU="${GMU:-0.84}"
 KVD="${KVD:-fp8}"
 CONTAINER_NAME="${CONTAINER_NAME:-ling33-tp4}"
@@ -93,6 +113,7 @@ docker run --restart no --name "$CONTAINER_NAME" -d \
   --memory 110g --memory-swap 110g --ulimit memlock=-1:-1 \
   --cap-add IPC_LOCK --device /dev/infiniband:/dev/infiniband \
   "${MOUNT_ARGS[@]}" \
+  "${TUNE_ARGS[@]}" \
   -e VLLM_USE_RUST_FRONTEND=0 \
   -e VLLM_HOST_IP="$HOST_IP" \
   -e HF_HOME=/cache/hf \
@@ -106,11 +127,11 @@ docker run --restart no --name "$CONTAINER_NAME" -d \
   -e SPARKNET_TRANSPORT=oneshot-switched \
   -e SPARKNET_ROCE_HCA=rocep1s0f1,roceP2p1s0f1 \
   -e SPARKNET_ROCE_TRAFFIC_CLASS=106 \
-  -e SPARKNET_ROCE_PROXY_CPU=fast \
+  -e SPARKNET_ROCE_PROXY_CPU="$PROXY_CPU" \
   -e SPARKNET_ROCE_TIMEOUT_MS=300000 \
-  -e SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES=524288 \
-  -e SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES=262144 \
-  -e SPARKNET_ROCE_ALLGATHER_MAX_BYTES=262144 \
+  -e SPARKNET_ROCE_ALLREDUCE_CAPACITY_BYTES="$ALLREDUCE_CAP" \
+  -e SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES="$ALLREDUCE_MAX" \
+  -e SPARKNET_ROCE_ALLGATHER_MAX_BYTES="$ALLGATHER_MAX" \
   -e 'SPARKNET_ROCE_SUBNETS={"roceP2p1s0f1":"10.74.0.0/24","rocep1s0f1":"10.73.0.0/24"}' \
   -e NCCL_NET=IB \
   -e NCCL_IB_DISABLE=0 \
@@ -119,15 +140,14 @@ docker run --restart no --name "$CONTAINER_NAME" -d \
   -e NCCL_IB_TC=106 \
   -e NCCL_IB_SL=3 \
   -e NCCL_MIN_NCHANNELS=4 \
-  -e NCCL_MAX_NCHANNELS=4 \
+  -e NCCL_MAX_NCHANNELS="$MAX_NCHANNELS" \
   -e NCCL_IB_ROCE_VERSION_NUM=2 \
   -e NCCL_IB_ADDR_FAMILY=AF_INET \
   -e NCCL_IB_ADDR_RANGE=10.73.0.0/24 \
   -e NCCL_IB_SUBNET_AWARE_ROUTING=1 \
   -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
-  -e NCCL_ALGO=Ring \
   -e NCCL_PROTO=^LL128 \
-  -e NCCL_BUFFSIZE=4194304 \
+  -e NCCL_BUFFSIZE="$NCCL_BUF" \
   -e NCCL_P2P_NET_CHUNKSIZE=524288 \
   -e NCCL_NCHANNELS_PER_NET_PEER=2 \
   -e NCCL_SOCKET_IFNAME="$NET_IF" \
